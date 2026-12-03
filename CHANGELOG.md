@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `relay` wakes a session with no running process, such as an idle background session Claude Code retired, with `claude --bg --resume` and then delivers the event, instead of retrying and dropping it. It resumes without a prompt, so if the session was running after all, the copy Claude Code starts is idle and `relay` stops and removes it.
+
 ## v0.8.1 - 2026-11-25
 
 ### Changed
