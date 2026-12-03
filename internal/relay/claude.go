@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +18,20 @@ import (
 )
 
 const deliveryTimeout = 5 * time.Minute
+
+// wakeTimeout bounds how long Deliver keeps sending to a session it woke until
+// the session takes messages.
+var (
+	wakeTimeout = 30 * time.Second
+	wakePoll    = 2 * time.Second
+)
+
+// notLive is what the plugin replies for a session with no running process.
+const notLive = "cc-monitors-relay: not sent: no live session "
+
+// copyNote is how `claude --bg --resume` reports that it started a copy
+// instead of continuing the session, with the copy's short id.
+var copyNote = regexp.MustCompile(`started a (?:\S+ )?copy as ([0-9A-Za-z_-]+)`)
 
 //go:embed all:plugin
 var pluginFS embed.FS
@@ -55,13 +70,36 @@ func (c Claude) Resolve(ctx context.Context, session string) (Session, error) {
 	return Session{ID: a.SessionID, ShortID: a.ID}, nil
 }
 
-// Deliver sends text to the running session s through the slash command of
-// the embedded plugin, which calls $.session.send without a model call. A
-// session that is not running is an error rather than resumed.
+// Deliver sends text to session s through the slash command of the embedded
+// plugin, which calls $.session.send without a model call. A session with no
+// running process, such as an idle background session Claude Code retired, is
+// woken first.
 func (c Claude) Deliver(ctx context.Context, s Session, text string) error {
 	ctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
 	defer cancel()
 
+	err := c.send(ctx, s.ID, text)
+	if !isNotLive(err) {
+		return err
+	}
+	if err := c.wake(ctx, s.ID); err != nil {
+		return fmt.Errorf("wake %s: %w", s.ID, err)
+	}
+	deadline := time.Now().Add(wakeTimeout)
+	for {
+		err = c.send(ctx, s.ID, text)
+		if !isNotLive(err) || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wakePoll):
+		}
+	}
+}
+
+func (c Claude) send(ctx context.Context, id, text string) error {
 	dir, err := os.MkdirTemp("", "cc-monitors-relay-")
 	if err != nil {
 		return err
@@ -79,16 +117,50 @@ func (c Claude) Deliver(ctx context.Context, s Session, text string) error {
 	// cheap model with no settings, MCP servers or permissions, and the reply
 	// tells whether the plugin ran. No transcript is kept, so deliveries stay
 	// out of --resume.
-	out, err := c.claude(ctx, c.Dir, []string{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"},
+	out, _, err := c.claude(ctx, c.Dir, []string{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"},
 		"-p", "--plugin-dir", dir, "--no-session-persistence", "--setting-sources", "",
 		"--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 		"--model", "haiku", "--permission-mode", "dontAsk",
-		"--", "/send-message "+s.ID+" "+text)
+		"--", "/send-message "+id+" "+text)
 	if err != nil {
 		return err
 	}
 	if reply := strings.TrimSpace(string(out)); !strings.HasPrefix(reply, "cc-monitors-relay: sent to ") {
-		return fmt.Errorf("send to %s: %s", s.ID, tail(reply, maxStdoutInError))
+		return fmt.Errorf("send to %s: %s", id, tail(reply, maxStdoutInError))
+	}
+	return nil
+}
+
+func isNotLive(err error) bool {
+	return err != nil && strings.Contains(err.Error(), notLive)
+}
+
+// wake continues session id in the background under its own ID. It passes no
+// prompt: if the session turns out to be running, Claude Code starts an idle
+// copy instead, which is stopped and removed before it does anything. Any flag
+// besides the prompt would also start a copy.
+func (c Claude) wake(ctx context.Context, id string) error {
+	// --bg refuses an untrusted cwd. The session's own cwd is trusted, and a
+	// background session wakes in its saved cwd wherever it is resumed from.
+	dir := c.Dir
+	if agents, err := c.listAgents(ctx, true); err == nil {
+		if i := slices.IndexFunc(agents, func(a agent) bool { return a.SessionID == id && a.Cwd != "" }); i >= 0 {
+			dir = agents[i].Cwd
+		}
+	}
+	_, stderr, err := c.claude(ctx, dir, nil, "--bg", "--resume", id)
+	if err != nil {
+		return err
+	}
+	m := copyNote.FindStringSubmatch(stderr)
+	if m == nil {
+		return nil
+	}
+	// The session is live after all; the copy may have exited already, so only
+	// rm decides.
+	_, _, _ = c.claude(ctx, "", nil, "stop", m[1])
+	if _, _, err := c.claude(ctx, "", nil, "rm", m[1]); err != nil {
+		return fmt.Errorf("remove copy %s: %w", m[1], err)
 	}
 	return nil
 }
@@ -125,7 +197,7 @@ func (c Claude) listAgents(ctx context.Context, all bool) ([]agent, error) {
 	if all {
 		args = append(args, "--all")
 	}
-	out, err := c.claude(ctx, "", nil, args...)
+	out, _, err := c.claude(ctx, "", nil, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +208,7 @@ func (c Claude) listAgents(ctx context.Context, all bool) ([]agent, error) {
 	return agents, nil
 }
 
-func (c Claude) claude(ctx context.Context, dir string, env []string, args ...string) ([]byte, error) {
+func (c Claude) claude(ctx context.Context, dir string, env []string, args ...string) ([]byte, string, error) {
 	var out, errBuf strings.Builder
 	cmd := exec.CommandContext(ctx, "claude", args...)
 	cmd.Dir = dir
@@ -150,14 +222,14 @@ func (c Claude) claude(ctx context.Context, dir string, env []string, args ...st
 	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Run(); err != nil {
 		if msg := strings.TrimSpace(errBuf.String()); msg != "" {
-			return nil, fmt.Errorf("claude %s: %s", args[0], msg)
+			return nil, "", fmt.Errorf("claude %s: %s", args[0], msg)
 		}
 		// claude -p in auto mode exits 1 with the reason on stdout when it
 		// refused an action, as Claude Code 2.1.319 and later do.
 		if msg := strings.TrimSpace(out.String()); msg != "" {
-			return nil, fmt.Errorf("claude %s: %w: %s", args[0], err, tail(msg, maxStdoutInError))
+			return nil, "", fmt.Errorf("claude %s: %w: %s", args[0], err, tail(msg, maxStdoutInError))
 		}
-		return nil, fmt.Errorf("claude %s: %w", args[0], err)
+		return nil, "", fmt.Errorf("claude %s: %w", args[0], err)
 	}
 	if c.Log != nil {
 		for line := range strings.Lines(errBuf.String()) {
@@ -167,7 +239,7 @@ func (c Claude) claude(ctx context.Context, dir string, env []string, args ...st
 			}
 		}
 	}
-	return []byte(out.String()), nil
+	return []byte(out.String()), errBuf.String(), nil
 }
 
 // tail returns the last n bytes of s, cut at a rune boundary and prefixed with
