@@ -122,6 +122,7 @@ func TestDeliver(t *testing.T) {
 	// takes messages once its file exists in $STATE.
 	state := t.TempDir()
 	t.Setenv("STATE", state)
+	t.Setenv("LONG", strings.Repeat("x", maxStdoutInError))
 	wakeTimeout, wakePoll = 50*time.Millisecond, 10*time.Millisecond
 	fakeClaude(t, `printf "%s\n" "$*" | head -1 >> "$STATE/calls"
 case $1 in
@@ -141,7 +142,8 @@ for a; do last=$a; done
 set -- $last
 if [ "$2" = sid-other ]; then echo "I cannot run that command."; exit; fi
 if [ "$2" = sid-ok ] || [ -f "$STATE/$2" ]; then echo "cc-monitors-relay: sent to $2"; exit; fi
-echo "cc-monitors-relay: not sent: no live session on this machine has id $2 (...)"; exit 1
+if [ "$2" = sid-warn ]; then echo "Warning: sign-in expires soon" >&2; fi
+echo "cc-monitors-relay: not sent: no live session on this machine has id $2 ($LONG)"; exit 1
 `)
 	calls := func() string {
 		b, _ := os.ReadFile(filepath.Join(state, "calls"))
@@ -172,6 +174,13 @@ echo "cc-monitors-relay: not sent: no live session on this machine has id $2 (..
 		t.Errorf("calls = %q, want %q", got, want)
 	}
 
+	if err := c.Deliver(context.Background(), Session{ID: "sid-warn"}, "hello"); err != nil {
+		t.Fatalf("Deliver to a stopped session with a warning on stderr = %v", err)
+	}
+	if got := calls(); !strings.HasPrefix(got, "send; agents --json --all; --bg --resume sid-warn; cwd ") || !strings.HasSuffix(got, "; send") {
+		t.Errorf("calls = %q, want a resume and a second send", got)
+	}
+
 	if err := c.Deliver(context.Background(), Session{ID: "sid-copy"}, "hello"); err != nil {
 		t.Fatalf("Deliver when resume starts a copy = %v", err)
 	}
@@ -179,7 +188,7 @@ echo "cc-monitors-relay: not sent: no live session on this machine has id $2 (..
 		t.Errorf("calls = %q, want %q", got, want)
 	}
 
-	if err := c.Deliver(context.Background(), Session{ID: "sid-gone/x"}, "hello"); err == nil || !strings.Contains(err.Error(), notLive) {
+	if err := c.Deliver(context.Background(), Session{ID: "sid-gone/x"}, "hello"); !isNotLive(err) {
 		t.Errorf("Deliver to a session that does not wake = %v", err)
 	}
 	if got := calls(); !strings.HasPrefix(got, "send; agents --json --all; --bg --resume sid-gone/x; cwd ") || strings.Count(got, "--bg") != 1 {

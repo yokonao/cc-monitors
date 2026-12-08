@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.9.1 - 2026-12-08
+
+### Fixed
+
+- `relay` wakes a session with no running process even when `claude -p` prints a warning to stderr, such as the one Claude Code 2.1.318 and later print when the sign-in expires soon. The warning hid the plugin's reply, so the event was retried and dropped.
+
 ## v0.9.0 - 2026-12-04
 
 ### Changed

@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -28,6 +29,8 @@ var (
 
 // notLive is what the plugin replies for a session with no running process.
 const notLive = "cc-monitors-relay: not sent: no live session "
+
+var errNotLive = errors.New("no running process")
 
 // copyNote is how `claude --bg --resume` reports that it started a copy
 // instead of continuing the session, with the copy's short id.
@@ -122,17 +125,22 @@ func (c Claude) send(ctx context.Context, id, text string) error {
 		"--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 		"--model", "haiku", "--permission-mode", "dontAsk",
 		"--", "/send-message "+id+" "+text)
+	reply := strings.TrimSpace(string(out))
+	// Checked before err, which holds only stderr if claude also printed a warning.
+	if strings.HasPrefix(reply, notLive) {
+		return fmt.Errorf("send to %s: %w: %s", id, errNotLive, tail(reply, maxStdoutInError))
+	}
 	if err != nil {
 		return err
 	}
-	if reply := strings.TrimSpace(string(out)); !strings.HasPrefix(reply, "cc-monitors-relay: sent to ") {
+	if !strings.HasPrefix(reply, "cc-monitors-relay: sent to ") {
 		return fmt.Errorf("send to %s: %s", id, tail(reply, maxStdoutInError))
 	}
 	return nil
 }
 
 func isNotLive(err error) bool {
-	return err != nil && strings.Contains(err.Error(), notLive)
+	return errors.Is(err, errNotLive)
 }
 
 // wake continues session id in the background under its own ID. It passes no
@@ -208,6 +216,7 @@ func (c Claude) listAgents(ctx context.Context, all bool) ([]agent, error) {
 	return agents, nil
 }
 
+// claude returns stdout even when the command fails.
 func (c Claude) claude(ctx context.Context, dir string, env []string, args ...string) ([]byte, string, error) {
 	var out, errBuf strings.Builder
 	cmd := exec.CommandContext(ctx, "claude", args...)
@@ -222,14 +231,14 @@ func (c Claude) claude(ctx context.Context, dir string, env []string, args ...st
 	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Run(); err != nil {
 		if msg := strings.TrimSpace(errBuf.String()); msg != "" {
-			return nil, "", fmt.Errorf("claude %s: %s", args[0], msg)
+			return []byte(out.String()), "", fmt.Errorf("claude %s: %s", args[0], msg)
 		}
 		// claude -p in auto mode exits 1 with the reason on stdout when it
 		// refused an action, as Claude Code 2.1.319 and later do.
 		if msg := strings.TrimSpace(out.String()); msg != "" {
-			return nil, "", fmt.Errorf("claude %s: %w: %s", args[0], err, tail(msg, maxStdoutInError))
+			return []byte(out.String()), "", fmt.Errorf("claude %s: %w: %s", args[0], err, tail(msg, maxStdoutInError))
 		}
-		return nil, "", fmt.Errorf("claude %s: %w", args[0], err)
+		return []byte(out.String()), "", fmt.Errorf("claude %s: %w", args[0], err)
 	}
 	if c.Log != nil {
 		for line := range strings.Lines(errBuf.String()) {
