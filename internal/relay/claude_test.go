@@ -76,11 +76,31 @@ func fakeClaude(t *testing.T, script string) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
-func TestClaudeErrorPrefersStderr(t *testing.T) {
-	fakeClaude(t, "echo 'some output'\necho 'bad flag' >&2\nexit 2\n")
+func TestClaudeErrorQuotesStderr(t *testing.T) {
+	fakeClaude(t, "echo 'bad flag' >&2\nexit 2\n")
 	_, _, err := Claude{}.claude(context.Background(), "", nil, "-p")
 	if err == nil || err.Error() != "claude -p: bad flag" {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestClaudeErrorQuotesStderrAndStdout(t *testing.T) {
+	fakeClaude(t, "echo 'Refused: no safety check for Bash'\necho 'Warning: sign-in expires soon' >&2\nexit 1\n")
+	_, _, err := Claude{}.claude(context.Background(), "", nil, "-p")
+	if err == nil || err.Error() != "claude -p: Warning: sign-in expires soon; stdout: Refused: no safety check for Bash" {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestClaudeErrorKeepsStdoutTailWithStderr(t *testing.T) {
+	fakeClaude(t, "printf 'HEAD%0400dEND!'\necho 'Warning' >&2\nexit 1\n")
+	_, _, err := Claude{}.claude(context.Background(), "", nil, "-p")
+	if err == nil {
+		t.Fatal("no error")
+	}
+	msg, ok := strings.CutPrefix(err.Error(), "claude -p: Warning; stdout: ...")
+	if !ok || !strings.HasSuffix(msg, "0END!") || len(msg) != maxStdoutInError {
+		t.Errorf("err = %q, want the tail of stdout after stderr", err)
 	}
 }
 

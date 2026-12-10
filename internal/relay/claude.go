@@ -126,15 +126,15 @@ func (c Claude) send(ctx context.Context, id, text string) error {
 		"--model", "haiku", "--permission-mode", "dontAsk",
 		"--", "/send-message "+id+" "+text)
 	reply := strings.TrimSpace(string(out))
-	// Checked before err, which holds only stderr if claude also printed a warning.
+	// Checked before err, which quotes only the tail of stdout.
 	if strings.HasPrefix(reply, notLive) {
-		return fmt.Errorf("send to %s: %w: %s", id, errNotLive, tail(reply, maxStdoutInError))
+		return fmt.Errorf("send to %s: %w: %s", id, errNotLive, tail(reply))
 	}
 	if err != nil {
 		return err
 	}
 	if !strings.HasPrefix(reply, "cc-monitors-relay: sent to ") {
-		return fmt.Errorf("send to %s: %s", id, tail(reply, maxStdoutInError))
+		return fmt.Errorf("send to %s: %s", id, tail(reply))
 	}
 	return nil
 }
@@ -230,15 +230,22 @@ func (c Claude) claude(ctx context.Context, dir string, env []string, args ...st
 	// holds the output pipes keeps Run blocked after ctx is done.
 	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Run(); err != nil {
-		if msg := strings.TrimSpace(errBuf.String()); msg != "" {
-			return []byte(out.String()), "", fmt.Errorf("claude %s: %s", args[0], msg)
-		}
+		stderr, stdout := strings.TrimSpace(errBuf.String()), strings.TrimSpace(out.String())
+		switch {
+		// A warning on stderr, such as the sign-in expiry one, comes with the
+		// failure's reason on stdout.
+		case stderr != "" && stdout != "":
+			err = fmt.Errorf("claude %s: %s; stdout: %s", args[0], stderr, tail(stdout))
+		case stderr != "":
+			err = fmt.Errorf("claude %s: %s", args[0], stderr)
 		// claude -p in auto mode exits 1 with the reason on stdout when it
 		// refused an action, as Claude Code 2.1.319 and later do.
-		if msg := strings.TrimSpace(out.String()); msg != "" {
-			return []byte(out.String()), "", fmt.Errorf("claude %s: %w: %s", args[0], err, tail(msg, maxStdoutInError))
+		case stdout != "":
+			err = fmt.Errorf("claude %s: %w: %s", args[0], err, tail(stdout))
+		default:
+			err = fmt.Errorf("claude %s: %w", args[0], err)
 		}
-		return []byte(out.String()), "", fmt.Errorf("claude %s: %w", args[0], err)
+		return []byte(out.String()), "", err
 	}
 	if c.Log != nil {
 		for line := range strings.Lines(errBuf.String()) {
@@ -251,13 +258,13 @@ func (c Claude) claude(ctx context.Context, dir string, env []string, args ...st
 	return []byte(out.String()), errBuf.String(), nil
 }
 
-// tail returns the last n bytes of s, cut at a rune boundary and prefixed with
-// "..." if anything was dropped. A final reply puts the reason last.
-func tail(s string, n int) string {
-	if len(s) <= n {
+// tail returns the last maxStdoutInError bytes of s, cut at a rune boundary and
+// prefixed with "..." if anything was dropped. A final reply puts the reason last.
+func tail(s string) string {
+	if len(s) <= maxStdoutInError {
 		return s
 	}
-	i := len(s) - n
+	i := len(s) - maxStdoutInError
 	for i < len(s) && !utf8.RuneStart(s[i]) {
 		i++
 	}

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.9.2 - 2026-12-11
+
+### Fixed
+
+- `relay` logs both stderr and the end of stdout when a `claude` call fails with output on both. A warning on stderr, such as the sign-in expiry one, used to hide the reason for the failure on stdout.
+
 ## v0.9.1 - 2026-12-08
 
 ### Fixed
